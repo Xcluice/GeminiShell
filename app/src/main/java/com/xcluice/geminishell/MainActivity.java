@@ -21,16 +21,19 @@ import android.webkit.PermissionRequest;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
 
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.util.Collections;
 
 public class MainActivity extends Activity {
 
@@ -41,7 +44,7 @@ public class MainActivity extends Activity {
     // Tap highlight off + near-zero animations/blur for old hardware
     private static final String CSS =
         "*{-webkit-tap-highlight-color:transparent!important;-webkit-touch-callout:none}"
-        + "*,*::before,*::after{animation-duration:1ms!important;animation-delay:0s!important;"
+        + "*,*::before,*::after{animation-duration:1ms!important;animation-delay:0s!important;animation-iteration-count:1!important;"
         + "transition-duration:1ms!important;transition-delay:0s!important;"
         + "scroll-behavior:auto!important;backdrop-filter:none!important;"
         + "-webkit-backdrop-filter:none!important}"
@@ -56,11 +59,14 @@ public class MainActivity extends Activity {
         + "s.textContent='" + CSS + "';"
         + "(document.head||document.documentElement).appendChild(s);})()";
 
-    // Only pure tracking hosts; nothing Gemini itself needs
+    // Only tracking and logging hosts; nothing Gemini itself needs
     private static final String[] BLOCKED = {
         "google-analytics.com", "googletagmanager.com", "doubleclick.net",
-        "googlesyndication.com", "googleadservices.com"
+        "googlesyndication.com", "googleadservices.com", "csi.gstatic.com"
     };
+
+    private static final String READY =
+        "!!document.querySelector('rich-textarea,[contenteditable=true]')";
 
     private WebView web;
     private boolean webDead;
@@ -68,6 +74,7 @@ public class MainActivity extends Activity {
     private File camFile;
     private Uri camUri;
     private PermissionRequest pendingPerm;
+    private LoadingView loading;
 
     private static boolean isInternal(String host) {
         if (host == null) return false;
@@ -96,7 +103,12 @@ public class MainActivity extends Activity {
         web.setOverScrollMode(View.OVER_SCROLL_NEVER);
         web.setVerticalScrollBarEnabled(false);
         web.setHorizontalScrollBarEnabled(false);
-        setContentView(web, new ViewGroup.LayoutParams(-1, -1));
+        FrameLayout root = new FrameLayout(this);
+        root.addView(web, new FrameLayout.LayoutParams(-1, -1));
+        loading = new LoadingView(this);
+        root.addView(loading, new FrameLayout.LayoutParams(-1, -1));
+        setContentView(root, new ViewGroup.LayoutParams(-1, -1));
+        loading.postDelayed(this::hideLoading, 12000);
 
         web.setHapticFeedbackEnabled(false);
         // Consume long-press on images: it starts a drag that freezes old Android
@@ -126,20 +138,35 @@ public class MainActivity extends Activity {
             }
 
             @Override
+            public void onPageCommitVisible(WebView v, String url) {
+                // Sign-in and other pages show at once; Gemini waits for its input box
+                if (!"gemini.google.com".equals(Uri.parse(url).getHost())) hideLoading();
+                else waitForInput();
+            }
+
+            @Override
+            public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
+                if (r.isForMainFrame()) hideLoading();
+            }
+
+            @Override
             public void onPageFinished(WebView v, String url) {
                 v.evaluateJavascript(INJECT, null);
             }
 
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
-                String u = r.getUrl().toString();
+                Uri u = r.getUrl();
+                String host = u.getHost();
+                if (host == null) return null;
+                boolean block = "play.google.com".equals(host) && "/log".equals(u.getPath());
                 for (String k : BLOCKED) {
-                    if (u.contains(k)) {
-                        return new WebResourceResponse("text/plain", "utf-8", 204, "No Content",
-                            null, new ByteArrayInputStream(new byte[0]));
-                    }
+                    if (host.equals(k) || host.endsWith("." + k)) block = true;
                 }
-                return null;
+                if (!block) return null;
+                return new WebResourceResponse("text/plain", "utf-8", 200, "OK",
+                    Collections.singletonMap("Access-Control-Allow-Origin", "*"),
+                    new ByteArrayInputStream(new byte[0]));
             }
 
             @Override
@@ -208,6 +235,24 @@ public class MainActivity extends Activity {
         });
 
         if (b == null || web.restoreState(b) == null) web.loadUrl(HOME);
+    }
+
+    private void waitForInput() {
+        if (loading == null) return;
+        web.evaluateJavascript(READY, found -> {
+            if ("true".equals(found)) hideLoading();
+            else if (loading != null) loading.postDelayed(this::waitForInput, 250);
+        });
+    }
+
+    private void hideLoading() {
+        final LoadingView v = loading;
+        if (v == null) return;
+        loading = null;
+        v.animate().alpha(0f).setDuration(220).withEndAction(() -> {
+            ViewGroup parent = (ViewGroup) v.getParent();
+            if (parent != null) parent.removeView(v);
+        }).start();
     }
 
     private Intent cameraIntent() {
@@ -349,6 +394,7 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (web.canGoBack()) web.goBack(); else super.onBackPressed();
+        // Keep the loaded page alive, so the next open is instant
+        if (web.canGoBack()) web.goBack(); else moveTaskToBack(true);
     }
 }
