@@ -48,13 +48,11 @@ public class MainActivity extends Activity {
     private static final Map<String, String> CORS_HEADERS =
         Collections.singletonMap("Access-Control-Allow-Origin", "*");
 
-    // Tap highlight off + instant touch response + near-zero animations/blur for old hardware
+    // Tap highlight off + instant touch response + no blur, for old hardware
     private static final String CSS =
         "*{-webkit-tap-highlight-color:transparent!important;-webkit-touch-callout:none;text-rendering:optimizeSpeed!important}"
         + "html,body,button,a,[role=button]{touch-action:manipulation}"
-        + "*,*::before,*::after{animation-duration:1ms!important;animation-delay:0s!important;animation-iteration-count:1!important;"
-        + "transition-duration:1ms!important;transition-delay:0s!important;"
-        + "scroll-behavior:auto!important;backdrop-filter:none!important;"
+        + "*,*::before,*::after{scroll-behavior:auto!important;backdrop-filter:none!important;"
         + "-webkit-backdrop-filter:none!important}"
         + "html,body{overscroll-behavior:none}"
         + "img,video,canvas,a{-webkit-user-drag:none!important;user-drag:none!important}";
@@ -76,6 +74,7 @@ public class MainActivity extends Activity {
         + "if(document.querySelector(q)){window._gs.ready();return;}"
         + "var mo=new MutationObserver(function(){if(document.querySelector(q)){mo.disconnect();window._gs.ready();}});"
         + "mo.observe(document.documentElement,{childList:true,subtree:true});"
+        + "setTimeout(function(){mo.disconnect();},15000);"
         + "}})()";
 
     // Strictly ad/analytics/beacon hosts only — never block googleapis.com endpoints Gemini needs (e.g. sidebar history)
@@ -96,7 +95,6 @@ public class MainActivity extends Activity {
 
     private FrameLayout root;
     private WebView web;
-    private AssetCache assetCache;
     private boolean webDead;
     private ValueCallback<Uri[]> fileCb;
     private File camFile;
@@ -138,10 +136,6 @@ public class MainActivity extends Activity {
                 return new WebResourceResponse("text/plain", "utf-8", 204, "No Content",
                     CORS_HEADERS, new ByteArrayInputStream(EMPTY_BYTES));
             }
-            if ("play.google.com".equals(host) && path.startsWith("/log")) {
-                return new WebResourceResponse("text/plain", "utf-8", 200, "OK",
-                    CORS_HEADERS, new ByteArrayInputStream(EMPTY_BYTES));
-            }
         }
         for (String k : BLOCKED) {
             if (host.equals(k) || host.endsWith("." + k)) {
@@ -166,7 +160,6 @@ public class MainActivity extends Activity {
 
         WebSettings s = web.getSettings();
         String ua = s.getUserAgentString().replace("; wv", "").replace("Version/4.0 ", "");
-        assetCache = new AssetCache(getApplicationContext(), ua);
 
         if (!App.webReady) {
             loading = new LoadingView(this);
@@ -243,9 +236,8 @@ public class MainActivity extends Activity {
 
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
-                WebResourceResponse blocked = maybeBlock(r);
-                if (blocked != null) return blocked;
-                return assetCache.tryServe(r);
+                // Everything else goes to Chromium, which keeps its own HTTP and compiled-JS cache
+                return maybeBlock(r);
             }
 
             @Override
@@ -316,8 +308,6 @@ public class MainActivity extends Activity {
 
         if (!reusing) {
             if (b == null || web.restoreState(b) == null) web.loadUrl(HOME);
-        } else if (App.webReady) {
-            assetCache.allowBackgroundCaching();
         }
     }
 
@@ -331,12 +321,6 @@ public class MainActivity extends Activity {
 
     private void hideLoading() {
         App.webReady = true;
-        // Start saving immutable static bundles to local disk cache after initial load settles
-        if (web != null) {
-            web.postDelayed(() -> {
-                if (assetCache != null) assetCache.allowBackgroundCaching();
-            }, 3000);
-        }
         final LoadingView v = loading;
         if (v == null) return;
         loading = null;
@@ -484,7 +468,6 @@ public class MainActivity extends Activity {
     protected void onStop() {
         super.onStop();
         cleanOldFiles();
-        if (assetCache != null) assetCache.prune();
         new Thread(() -> CookieManager.getInstance().flush()).start();
     }
 

@@ -5,6 +5,7 @@ import android.content.Context;
 import android.content.MutableContextWrapper;
 import android.webkit.WebView;
 
+import java.io.File;
 import java.net.InetAddress;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -40,6 +41,13 @@ public final class App extends Application {
                 } catch (Throwable ignored) { }
             });
         }
+        // Remove the asset copies saved by v1.6
+        final File old = new File(getCacheDir(), "webassets");
+        pool.execute(() -> {
+            File[] files = old.listFiles();
+            if (files != null) for (File f : files) f.delete();
+            old.delete();
+        });
         pool.shutdown();
     }
 
