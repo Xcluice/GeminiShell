@@ -17,8 +17,11 @@ import android.provider.MediaStore;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.RenderProcessGoneDetail;
+import android.webkit.ServiceWorkerClient;
+import android.webkit.ServiceWorkerController;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -34,6 +37,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.util.Collections;
+import java.util.Map;
 
 public class MainActivity extends Activity {
 
@@ -41,9 +45,13 @@ public class MainActivity extends Activity {
     private static final int REQ_FILE = 1;
     private static final int REQ_MIC = 2;
 
-    // Tap highlight off + near-zero animations/blur for old hardware
+    private static final byte[] EMPTY_BYTES = new byte[0];
+    private static final Map<String, String> CORS_HEADERS =
+        Collections.singletonMap("Access-Control-Allow-Origin", "*");
+
+    // Tap highlight off + near-zero animations/blur + fast text layout for old hardware
     private static final String CSS =
-        "*{-webkit-tap-highlight-color:transparent!important;-webkit-touch-callout:none}"
+        "*{-webkit-tap-highlight-color:transparent!important;-webkit-touch-callout:none;text-rendering:optimizeSpeed!important}"
         + "*,*::before,*::after{animation-duration:1ms!important;animation-delay:0s!important;animation-iteration-count:1!important;"
         + "transition-duration:1ms!important;transition-delay:0s!important;"
         + "scroll-behavior:auto!important;backdrop-filter:none!important;"
@@ -51,18 +59,42 @@ public class MainActivity extends Activity {
         + "html,body{overscroll-behavior:none}"
         + "img,video,canvas,a{-webkit-user-drag:none!important;user-drag:none!important}";
 
+    // Injects CSS, preconnect hints, and a zero-lag MutationObserver to dismiss LoadingView instantly
     private static final String INJECT =
-        "(function(){if(document.getElementById('nth'))return;"
+        "(function(){var h=document.head||document.documentElement;if(!h)return;"
+        + "if(!document.getElementById('nth')){"
         + "document.addEventListener('dragstart',function(e){e.preventDefault();},true);"
         + "document.addEventListener('contextmenu',function(e){var t=e.target;if(t&&t.tagName==='IMG')e.preventDefault();},true);"
         + "var s=document.createElement('style');s.id='nth';"
         + "s.textContent='" + CSS + "';"
-        + "(document.head||document.documentElement).appendChild(s);})()";
+        + "h.appendChild(s);"
+        + "var hosts=['https://www.gstatic.com','https://fonts.gstatic.com','https://apis.google.com','https://lh3.googleusercontent.com'];"
+        + "for(var i=0;i<hosts.length;i++){var l=document.createElement('link');l.rel='preconnect';l.href=hosts[i];l.crossOrigin='';h.appendChild(l);}"
+        + "}"
+        + "if(window._gs&&!window._gsW){window._gsW=1;"
+        + "var q='rich-textarea,[contenteditable=true]';"
+        + "if(document.querySelector(q)){window._gs.ready();return;}"
+        + "var mo=new MutationObserver(function(){if(document.querySelector(q)){mo.disconnect();window._gs.ready();}});"
+        + "mo.observe(document.documentElement,{childList:true,subtree:true});"
+        + "}})()";
 
-    // Only tracking and logging hosts; nothing Gemini itself needs
+    // Only tracking, logging, ads, and promo hosts; nothing Gemini chat/auth/icons need
     private static final String[] BLOCKED = {
-        "google-analytics.com", "googletagmanager.com", "doubleclick.net",
-        "googlesyndication.com", "googleadservices.com", "csi.gstatic.com"
+        "google-analytics.com",
+        "analytics.google.com",
+        "googletagmanager.com",
+        "doubleclick.net",
+        "googlesyndication.com",
+        "googleadservices.com",
+        "adservice.google.com",
+        "csi.gstatic.com",
+        "clientmetrics-pa.googleapis.com",
+        "firebaselogging-pa.googleapis.com",
+        "firebaselogging.googleapis.com",
+        "ogads-pa.googleapis.com",
+        "waa-pa.googleapis.com",
+        "peoplestack-pa.googleapis.com",
+        "fundingchoicesmessages.google.com"
     };
 
     private static final String READY =
@@ -75,6 +107,13 @@ public class MainActivity extends Activity {
     private Uri camUri;
     private PermissionRequest pendingPerm;
     private LoadingView loading;
+
+    private final class ReadyBridge {
+        @JavascriptInterface
+        public void ready() {
+            runOnUiThread(MainActivity.this::hideLoading);
+        }
+    }
 
     private static boolean isInternal(String host) {
         if (host == null) return false;
@@ -93,24 +132,50 @@ public class MainActivity extends Activity {
         return false;
     }
 
+    private static WebResourceResponse maybeBlock(WebResourceRequest r) {
+        Uri u = r.getUrl();
+        String host = u.getHost();
+        if (host == null) return null;
+        String path = u.getPath();
+        if (path != null) {
+            if ("/gen_204".equals(path) || "/generate_204".equals(path) || "/log204".equals(path)) {
+                return new WebResourceResponse("text/plain", "utf-8", 204, "No Content",
+                    CORS_HEADERS, new ByteArrayInputStream(EMPTY_BYTES));
+            }
+            if ("play.google.com".equals(host) && path.startsWith("/log")) {
+                return new WebResourceResponse("text/plain", "utf-8", 200, "OK",
+                    CORS_HEADERS, new ByteArrayInputStream(EMPTY_BYTES));
+            }
+        }
+        for (String k : BLOCKED) {
+            if (host.equals(k) || host.endsWith("." + k)) {
+                return new WebResourceResponse("text/plain", "utf-8", 200, "OK",
+                    CORS_HEADERS, new ByteArrayInputStream(EMPTY_BYTES));
+            }
+        }
+        return null;
+    }
+
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
-        cleanOldFiles();
 
         web = new WebView(this);
         web.setBackgroundColor(0xFF131314);
         web.setOverScrollMode(View.OVER_SCROLL_NEVER);
         web.setVerticalScrollBarEnabled(false);
         web.setHorizontalScrollBarEnabled(false);
+        web.setHapticFeedbackEnabled(false);
+        web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
+        web.addJavascriptInterface(new ReadyBridge(), "_gs");
+
         FrameLayout root = new FrameLayout(this);
         root.addView(web, new FrameLayout.LayoutParams(-1, -1));
         loading = new LoadingView(this);
         root.addView(loading, new FrameLayout.LayoutParams(-1, -1));
         setContentView(root, new ViewGroup.LayoutParams(-1, -1));
-        loading.postDelayed(this::hideLoading, 12000);
+        loading.postDelayed(this::hideLoading, 8000);
 
-        web.setHapticFeedbackEnabled(false);
         // Consume long-press on images: it starts a drag that freezes old Android
         web.setOnLongClickListener(v -> {
             int t = web.getHitTestResult().getType();
@@ -121,8 +186,13 @@ public class MainActivity extends Activity {
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
+        s.setDatabaseEnabled(true);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
         s.setSupportMultipleWindows(false);
+        s.setMediaPlaybackRequiresUserGesture(true);
+        s.setGeolocationEnabled(false);
+        s.setNeedInitialFocus(false);
+        s.setSaveFormData(false);
         s.setTextZoom(100);
         String ua = s.getUserAgentString().replace("; wv", "").replace("Version/4.0 ", "");
         s.setUserAgentString(ua);
@@ -130,6 +200,17 @@ public class MainActivity extends Activity {
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
         cm.setAcceptThirdPartyCookies(web, true);
+
+        try {
+            ServiceWorkerController swc = ServiceWorkerController.getInstance();
+            swc.getServiceWorkerWebSettings().setCacheMode(WebSettings.LOAD_DEFAULT);
+            swc.setServiceWorkerClient(new ServiceWorkerClient() {
+                @Override
+                public WebResourceResponse shouldInterceptRequest(WebResourceRequest r) {
+                    return maybeBlock(r);
+                }
+            });
+        } catch (Throwable ignored) { }
 
         web.setWebViewClient(new WebViewClient() {
             @Override
@@ -139,7 +220,8 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPageCommitVisible(WebView v, String url) {
-                // Sign-in and other pages show at once; Gemini waits for its input box
+                v.evaluateJavascript(INJECT, null);
+                // Sign-in and other pages show at once; Gemini hides via ReadyBridge + fast fallback
                 if (!"gemini.google.com".equals(Uri.parse(url).getHost())) hideLoading();
                 else waitForInput();
             }
@@ -156,17 +238,7 @@ public class MainActivity extends Activity {
 
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
-                Uri u = r.getUrl();
-                String host = u.getHost();
-                if (host == null) return null;
-                boolean block = "play.google.com".equals(host) && "/log".equals(u.getPath());
-                for (String k : BLOCKED) {
-                    if (host.equals(k) || host.endsWith("." + k)) block = true;
-                }
-                if (!block) return null;
-                return new WebResourceResponse("text/plain", "utf-8", 200, "OK",
-                    Collections.singletonMap("Access-Control-Allow-Origin", "*"),
-                    new ByteArrayInputStream(new byte[0]));
+                return maybeBlock(r);
             }
 
             @Override
@@ -241,7 +313,7 @@ public class MainActivity extends Activity {
         if (loading == null) return;
         web.evaluateJavascript(READY, found -> {
             if ("true".equals(found)) hideLoading();
-            else if (loading != null) loading.postDelayed(this::waitForInput, 250);
+            else if (loading != null) loading.postDelayed(this::waitForInput, 150);
         });
     }
 
@@ -249,7 +321,10 @@ public class MainActivity extends Activity {
         final LoadingView v = loading;
         if (v == null) return;
         loading = null;
-        v.animate().alpha(0f).setDuration(220).withEndAction(() -> {
+        v.stop();
+        v.setClickable(false);
+        v.setFocusable(false);
+        v.animate().alpha(0f).setDuration(120).withLayer().withEndAction(() -> {
             ViewGroup parent = (ViewGroup) v.getParent();
             if (parent != null) parent.removeView(v);
         }).start();
@@ -387,9 +462,10 @@ public class MainActivity extends Activity {
     }
 
     @Override
-    protected void onPause() {
-        super.onPause();
-        CookieManager.getInstance().flush();
+    protected void onStop() {
+        super.onStop();
+        cleanOldFiles();
+        new Thread(() -> CookieManager.getInstance().flush()).start();
     }
 
     @Override

@@ -14,6 +14,7 @@ final class LoadingView extends View {
     private final Path star = new Path();
     private final long start = SystemClock.uptimeMillis();
     private final float dp;
+    private boolean stopped;
 
     LoadingView(Context c) {
         super(c);
@@ -28,13 +29,19 @@ final class LoadingView extends View {
         star.close();
     }
 
+    void stop() {
+        stopped = true;
+    }
+
     @Override
     protected void onDraw(Canvas c) {
         long t = SystemClock.uptimeMillis() - start;
         float breathe = 0.86f + 0.14f * (float) Math.sin(t / 260.0);
         double angle = t / 220.0;
 
-        c.translate(getWidth() / 2f, getHeight() / 2f);
+        int cx = getWidth() / 2;
+        int cy = getHeight() / 2;
+        c.translate(cx, cy);
 
         paint.setColor(0xFFF2F2F2);
         c.save();
@@ -51,7 +58,10 @@ final class LoadingView extends View {
         }
         paint.setAlpha(255);
 
-        // About 30 fps keeps the CPU free for the page
-        postInvalidateDelayed(33);
+        // Only dirty the small center bounding box to minimize GPU overdraw during page load
+        if (!stopped) {
+            int box = (int) (56 * dp);
+            postInvalidateDelayed(33, cx - box, cy - box, cx + box, cy + box);
+        }
     }
 }
