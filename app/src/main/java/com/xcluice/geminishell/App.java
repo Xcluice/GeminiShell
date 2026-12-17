@@ -1,12 +1,18 @@
 package com.xcluice.geminishell;
 
 import android.app.Application;
+import android.content.Context;
+import android.content.MutableContextWrapper;
+import android.webkit.WebView;
 
 import java.net.InetAddress;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** Pre-warms OS DNS cache in parallel as soon as the process starts. */
+/**
+ * Pre-warms OS DNS cache on process start and keeps the loaded WebView
+ * alive in memory across Activity recreations for instant reopen.
+ */
 public final class App extends Application {
 
     private static final String[] PRECONNECT_HOSTS = {
@@ -18,6 +24,10 @@ public final class App extends Application {
         "lh3.googleusercontent.com",
         "accounts.google.com"
     };
+
+    static WebView cachedWeb;
+    static MutableContextWrapper webCtx;
+    static boolean webReady;
 
     @Override
     public void onCreate() {
@@ -31,5 +41,28 @@ public final class App extends Application {
             });
         }
         pool.shutdown();
+    }
+
+    static WebView acquireWebView(Context activityCtx) {
+        if (cachedWeb != null && webCtx != null) {
+            webCtx.setBaseContext(activityCtx);
+            return cachedWeb;
+        }
+        webCtx = new MutableContextWrapper(activityCtx);
+        cachedWeb = new WebView(webCtx);
+        webReady = false;
+        return cachedWeb;
+    }
+
+    static void releaseWebView(Context appCtx) {
+        if (webCtx != null) {
+            webCtx.setBaseContext(appCtx);
+        }
+    }
+
+    static void dropWebView() {
+        cachedWeb = null;
+        webCtx = null;
+        webReady = false;
     }
 }

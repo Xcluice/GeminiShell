@@ -20,7 +20,6 @@ import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.RenderProcessGoneDetail;
-import android.webkit.ServiceWorkerClient;
 import android.webkit.ServiceWorkerController;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -49,9 +48,10 @@ public class MainActivity extends Activity {
     private static final Map<String, String> CORS_HEADERS =
         Collections.singletonMap("Access-Control-Allow-Origin", "*");
 
-    // Tap highlight off + near-zero animations/blur + fast text layout for old hardware
+    // Tap highlight off + instant touch response + near-zero animations/blur for old hardware
     private static final String CSS =
         "*{-webkit-tap-highlight-color:transparent!important;-webkit-touch-callout:none;text-rendering:optimizeSpeed!important}"
+        + "html,body,button,a,[role=button]{touch-action:manipulation}"
         + "*,*::before,*::after{animation-duration:1ms!important;animation-delay:0s!important;animation-iteration-count:1!important;"
         + "transition-duration:1ms!important;transition-delay:0s!important;"
         + "scroll-behavior:auto!important;backdrop-filter:none!important;"
@@ -78,7 +78,7 @@ public class MainActivity extends Activity {
         + "mo.observe(document.documentElement,{childList:true,subtree:true});"
         + "}})()";
 
-    // Only tracking, logging, ads, and promo hosts; nothing Gemini chat/auth/icons need
+    // Strictly ad/analytics/beacon hosts only — never block googleapis.com endpoints Gemini needs (e.g. sidebar history)
     private static final String[] BLOCKED = {
         "google-analytics.com",
         "analytics.google.com",
@@ -88,19 +88,15 @@ public class MainActivity extends Activity {
         "googleadservices.com",
         "adservice.google.com",
         "csi.gstatic.com",
-        "clientmetrics-pa.googleapis.com",
-        "firebaselogging-pa.googleapis.com",
-        "firebaselogging.googleapis.com",
-        "ogads-pa.googleapis.com",
-        "waa-pa.googleapis.com",
-        "peoplestack-pa.googleapis.com",
         "fundingchoicesmessages.google.com"
     };
 
     private static final String READY =
         "!!document.querySelector('rich-textarea,[contenteditable=true]')";
 
+    private FrameLayout root;
     private WebView web;
+    private AssetCache assetCache;
     private boolean webDead;
     private ValueCallback<Uri[]> fileCb;
     private File camFile;
@@ -160,21 +156,59 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle b) {
         super.onCreate(b);
 
-        web = new WebView(this);
-        web.setBackgroundColor(0xFF131314);
-        web.setOverScrollMode(View.OVER_SCROLL_NEVER);
-        web.setVerticalScrollBarEnabled(false);
-        web.setHorizontalScrollBarEnabled(false);
-        web.setHapticFeedbackEnabled(false);
-        web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
-        web.addJavascriptInterface(new ReadyBridge(), "_gs");
+        boolean reusing = App.cachedWeb != null;
+        web = App.acquireWebView(this);
+        ViewGroup oldParent = (ViewGroup) web.getParent();
+        if (oldParent != null) oldParent.removeView(web);
 
-        FrameLayout root = new FrameLayout(this);
+        root = new FrameLayout(this);
         root.addView(web, new FrameLayout.LayoutParams(-1, -1));
-        loading = new LoadingView(this);
-        root.addView(loading, new FrameLayout.LayoutParams(-1, -1));
+
+        WebSettings s = web.getSettings();
+        String ua = s.getUserAgentString().replace("; wv", "").replace("Version/4.0 ", "");
+        assetCache = new AssetCache(getApplicationContext(), ua);
+
+        if (!App.webReady) {
+            loading = new LoadingView(this);
+            root.addView(loading, new FrameLayout.LayoutParams(-1, -1));
+            loading.postDelayed(this::hideLoading, 8000);
+        }
         setContentView(root, new ViewGroup.LayoutParams(-1, -1));
-        loading.postDelayed(this::hideLoading, 8000);
+
+        if (!reusing) {
+            web.setBackgroundColor(0xFF131314);
+            web.setOverScrollMode(View.OVER_SCROLL_NEVER);
+            web.setVerticalScrollBarEnabled(false);
+            web.setHorizontalScrollBarEnabled(false);
+            web.setHapticFeedbackEnabled(false);
+            web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
+
+            s.setJavaScriptEnabled(true);
+            s.setDomStorageEnabled(true);
+            s.setDatabaseEnabled(true);
+            s.setCacheMode(WebSettings.LOAD_DEFAULT);
+            s.setSupportMultipleWindows(false);
+            s.setMediaPlaybackRequiresUserGesture(true);
+            s.setGeolocationEnabled(false);
+            s.setNeedInitialFocus(false);
+            s.setSaveFormData(false);
+            s.setTextZoom(100);
+            s.setUserAgentString(ua);
+
+            CookieManager cm = CookieManager.getInstance();
+            cm.setAcceptCookie(true);
+            cm.setAcceptThirdPartyCookies(web, true);
+
+            try {
+                ServiceWorkerController.getInstance()
+                    .getServiceWorkerWebSettings()
+                    .setCacheMode(WebSettings.LOAD_DEFAULT);
+            } catch (Throwable ignored) { }
+        }
+
+        // Re-bind Activity-scoped bridge and listeners so they always point to the active Activity
+        web.removeJavascriptInterface("_gs");
+        web.addJavascriptInterface(new ReadyBridge(), "_gs");
 
         // Consume long-press on images: it starts a drag that freezes old Android
         web.setOnLongClickListener(v -> {
@@ -182,35 +216,6 @@ public class MainActivity extends Activity {
             return t == WebView.HitTestResult.IMAGE_TYPE
                 || t == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE;
         });
-
-        WebSettings s = web.getSettings();
-        s.setJavaScriptEnabled(true);
-        s.setDomStorageEnabled(true);
-        s.setDatabaseEnabled(true);
-        s.setCacheMode(WebSettings.LOAD_DEFAULT);
-        s.setSupportMultipleWindows(false);
-        s.setMediaPlaybackRequiresUserGesture(true);
-        s.setGeolocationEnabled(false);
-        s.setNeedInitialFocus(false);
-        s.setSaveFormData(false);
-        s.setTextZoom(100);
-        String ua = s.getUserAgentString().replace("; wv", "").replace("Version/4.0 ", "");
-        s.setUserAgentString(ua);
-
-        CookieManager cm = CookieManager.getInstance();
-        cm.setAcceptCookie(true);
-        cm.setAcceptThirdPartyCookies(web, true);
-
-        try {
-            ServiceWorkerController swc = ServiceWorkerController.getInstance();
-            swc.getServiceWorkerWebSettings().setCacheMode(WebSettings.LOAD_DEFAULT);
-            swc.setServiceWorkerClient(new ServiceWorkerClient() {
-                @Override
-                public WebResourceResponse shouldInterceptRequest(WebResourceRequest r) {
-                    return maybeBlock(r);
-                }
-            });
-        } catch (Throwable ignored) { }
 
         web.setWebViewClient(new WebViewClient() {
             @Override
@@ -238,7 +243,9 @@ public class MainActivity extends Activity {
 
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
-                return maybeBlock(r);
+                WebResourceResponse blocked = maybeBlock(r);
+                if (blocked != null) return blocked;
+                return assetCache.tryServe(r);
             }
 
             @Override
@@ -259,6 +266,7 @@ public class MainActivity extends Activity {
             public boolean onRenderProcessGone(WebView v, RenderProcessGoneDetail d) {
                 // Low memory killed the page: restart cleanly instead of crashing
                 webDead = true;
+                App.dropWebView();
                 recreate();
                 return true;
             }
@@ -306,7 +314,11 @@ public class MainActivity extends Activity {
             }
         });
 
-        if (b == null || web.restoreState(b) == null) web.loadUrl(HOME);
+        if (!reusing) {
+            if (b == null || web.restoreState(b) == null) web.loadUrl(HOME);
+        } else if (App.webReady) {
+            assetCache.allowBackgroundCaching();
+        }
     }
 
     private void waitForInput() {
@@ -318,6 +330,13 @@ public class MainActivity extends Activity {
     }
 
     private void hideLoading() {
+        App.webReady = true;
+        // Start saving immutable static bundles to local disk cache after initial load settles
+        if (web != null) {
+            web.postDelayed(() -> {
+                if (assetCache != null) assetCache.allowBackgroundCaching();
+            }, 3000);
+        }
         final LoadingView v = loading;
         if (v == null) return;
         loading = null;
@@ -458,14 +477,24 @@ public class MainActivity extends Activity {
     @Override
     protected void onSaveInstanceState(Bundle o) {
         super.onSaveInstanceState(o);
-        if (!webDead) web.saveState(o);
+        if (!webDead && web != null) web.saveState(o);
     }
 
     @Override
     protected void onStop() {
         super.onStop();
         cleanOldFiles();
+        if (assetCache != null) assetCache.prune();
         new Thread(() -> CookieManager.getInstance().flush()).start();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (root != null && web != null) {
+            root.removeView(web);
+        }
+        App.releaseWebView(getApplicationContext());
+        super.onDestroy();
     }
 
     @Override
